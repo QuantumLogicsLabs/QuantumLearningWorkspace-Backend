@@ -2,9 +2,9 @@ import pytest
 from unittest.mock import patch
 from httpx import ASGITransport, AsyncClient
 
-import database
 from main import app
 from auth_utils import create_access_token
+from web.backend import database
 
 
 class MockAsyncCursor:
