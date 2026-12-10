@@ -136,8 +136,35 @@ class InMemoryCollection:
             inserted_ids.append(doc["_id"])
         return type("InsertManyResult", (), {"inserted_ids": inserted_ids})()
 
-    def find(self, query: Optional[Dict[str, Any]] = None):
+    def find(
+        self,
+        query: Optional[Dict[str, Any]] = None,
+        projection: Optional[Dict[str, Any]] = None,
+    ):
         results = [dict(doc) for doc in self.documents if _match_doc(doc, query)]
+        if projection:
+            included_fields = [
+                key for key, include in projection.items()
+                if include and key != "_id"
+            ]
+            if included_fields:
+                results = [
+                    {
+                        key: value
+                        for key, value in doc.items()
+                        if key in included_fields
+                        or (key == "_id" and projection.get("_id", 1) != 0)
+                    }
+                    for doc in results
+                ]
+            else:
+                excluded_fields = {
+                    key for key, include in projection.items() if not include
+                }
+                results = [
+                    {key: value for key, value in doc.items() if key not in excluded_fields}
+                    for doc in results
+                ]
         return InMemoryCursor(results)
 
     async def delete_one(self, query: Dict[str, Any]):

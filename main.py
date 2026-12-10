@@ -908,6 +908,200 @@ async def get_study_pulse(
     }
 
 
+@app.get("/analytics/dashboard")
+async def get_analytics_dashboard(
+    tz: Optional[str] = None,
+    current_user_email: str = Depends(get_current_user_email),
+):
+    """Aggregate the authenticated user's quiz, flashcard, and activity history."""
+    email_clean = current_user_email.strip().lower()
+    user_tz = timezone.utc
+    if tz and tz.strip():
+        try:
+            user_tz = ZoneInfo(tz.strip())
+        except Exception:
+            user_tz = timezone.utc
+
+    quiz_col = get_quiz_results_collection()
+    reviews_col = get_flashcard_reviews_collection()
+    quiz_results = [
+        item async for item in quiz_col.find(
+            {"user_id": email_clean},
+            {"date_taken": 1, "timestamp": 1, "created_at": 1, "topic": 1, "is_correct": 1},
+        )
+    ]
+    review_results = [
+        item async for item in reviews_col.find(
+            {"user_id": email_clean},
+            {"date_reviewed": 1, "flashcard_id": 1, "topic": 1, "status": 1},
+        )
+    ]
+
+    activity_dates = set()
+    for item in quiz_results:
+        activity_date = to_user_date(
+            item.get("date_taken") or item.get("timestamp") or item.get("created_at"),
+            user_tz,
+        )
+        if activity_date:
+            activity_dates.add(activity_date)
+    for item in review_results:
+        activity_date = to_user_date(item.get("date_reviewed"), user_tz)
+        if activity_date:
+            activity_dates.add(activity_date)
+    async for item in get_uploads_collection().find(
+        {"user_id": email_clean}, {"upload_date": 1}
+    ):
+        activity_date = to_user_date(item.get("upload_date"), user_tz)
+        if activity_date:
+            activity_dates.add(activity_date)
+    async for item in get_chat_history_collection().find(
+        {"user_id": email_clean, "role": "user"}, {"timestamp": 1}
+    ):
+        activity_date = to_user_date(item.get("timestamp"), user_tz)
+        if activity_date:
+            activity_dates.add(activity_date)
+
+    today_date = datetime.now(user_tz).date()
+    streak_days, streak_active_today = compute_consecutive_streak(
+        activity_dates, today_date
+    )
+
+    daily_scores: Dict[date, Dict[str, int]] = {}
+    topic_scores: Dict[str, Dict[str, Any]] = {}
+
+    def get_topic_stats(topic_name: Any) -> Dict[str, Any]:
+        display_name = str(topic_name or "General").strip() or "General"
+        key = display_name.casefold()
+        if key not in topic_scores:
+            topic_scores[key] = {
+                "topic": display_name,
+                "correct": 0,
+                "incorrect": 0,
+                "known": 0,
+                "still_learning": 0,
+            }
+        return topic_scores[key]
+
+    for item in quiz_results:
+        is_correct = item.get("is_correct")
+        if not isinstance(is_correct, bool):
+            continue
+
+        topic_stats = get_topic_stats(item.get("topic"))
+        topic_stats["correct" if is_correct else "incorrect"] += 1
+
+        item_date = to_user_date(
+            item.get("date_taken") or item.get("timestamp") or item.get("created_at"),
+            user_tz,
+        )
+        if item_date:
+            day_stats = daily_scores.setdefault(item_date, {"correct": 0, "total": 0})
+            day_stats["total"] += 1
+            day_stats["correct"] += int(is_correct)
+
+    def review_timestamp(item: Dict[str, Any]) -> float:
+        value = item.get("date_reviewed")
+        if isinstance(value, str):
+            try:
+                value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            except ValueError:
+                return float("-inf")
+        if not isinstance(value, datetime):
+            return float("-inf")
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.timestamp()
+
+    latest_reviews: Dict[tuple, Dict[str, Any]] = {}
+    for item in review_results:
+        card_id = str(item.get("flashcard_id") or "").strip()
+        status = item.get("status")
+        if not card_id or status not in ("known", "still_learning"):
+            continue
+        topic_name = str(item.get("topic") or "General").strip() or "General"
+        key = (topic_name.casefold(), card_id)
+        existing = latest_reviews.get(key)
+        if existing is None or review_timestamp(item) >= review_timestamp(existing):
+            latest_reviews[key] = item
+
+    flashcard_status = {"known": 0, "still_learning": 0}
+    for item in latest_reviews.values():
+        status = item["status"]
+        flashcard_status[status] += 1
+        get_topic_stats(item.get("topic"))[status] += 1
+
+    quiz_scores_over_time = []
+    for day, scores in sorted(daily_scores.items()):
+        quiz_scores_over_time.append({
+            "date": day.isoformat(),
+            "score_percent": round(scores["correct"] / scores["total"] * 100),
+            "correct": scores["correct"],
+            "total": scores["total"],
+        })
+
+    topic_accuracy = []
+    weakest_topics = []
+    for stats in topic_scores.values():
+        quiz_total = stats["correct"] + stats["incorrect"]
+        if quiz_total:
+            topic_accuracy.append({
+                "topic": stats["topic"],
+                "correct": stats["correct"],
+                "total": quiz_total,
+                "accuracy_percent": round(stats["correct"] / quiz_total * 100),
+            })
+
+        combined_total = (
+            stats["correct"] + stats["incorrect"]
+            + stats["known"] + stats["still_learning"]
+        )
+        combined_correct = stats["correct"] + stats["known"]
+        mastery_percent = round(combined_correct / combined_total * 100) if combined_total else 0
+        if combined_total and (
+            mastery_percent < 60
+            or stats["incorrect"] > stats["correct"]
+            or stats["still_learning"] > stats["known"]
+        ):
+            weakest_topics.append({
+                "topic": stats["topic"],
+                "mastery_percent": mastery_percent,
+                "total": combined_total,
+                "correct": stats["correct"],
+                "incorrect": stats["incorrect"],
+                "known": stats["known"],
+                "still_learning": stats["still_learning"],
+            })
+
+    topic_accuracy.sort(key=lambda item: (item["accuracy_percent"], item["topic"].casefold()))
+    weakest_topics.sort(key=lambda item: (item["mastery_percent"], -item["total"]))
+
+    question_count = sum(
+        stats["correct"] + stats["incorrect"] for stats in topic_scores.values()
+    )
+    correct_count = sum(stats["correct"] for stats in topic_scores.values())
+
+    return {
+        "streak_days": streak_days,
+        "streak_active_today": streak_active_today,
+        "quiz_scores_over_time": quiz_scores_over_time,
+        "topic_accuracy": topic_accuracy,
+        "flashcard_status": {
+            **flashcard_status,
+            "total": sum(flashcard_status.values()),
+        },
+        "weakest_topics": weakest_topics[:5],
+        "summary": {
+            "questions_answered": question_count,
+            "overall_accuracy_percent": (
+                round(correct_count / question_count * 100) if question_count else 0
+            ),
+        },
+        "timezone": str(user_tz),
+        "local_date": today_date.isoformat(),
+    }
+
+
 @app.post("/change-password")
 async def change_password(
     request: ChangePasswordRequest,
